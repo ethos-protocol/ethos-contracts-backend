@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod atomic_release_tests;
 #[cfg(test)]
+mod escrow_proof_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod delegation_tests;
@@ -59,6 +61,11 @@ pub const MAX_COMPOSITION_DEPTH: u32 = 8;
 /// Maximum number of credentials accepted per `atomic_release_credentials` call
 /// (issue #781). Keeps the batch within per-transaction compute budget.
 pub const MAX_CREDENTIAL_BATCH: u32 = 50;
+
+/// Length in bytes of an escrow commitment: a SHA-256 digest (issue #1094).
+pub const ESCROW_COMMITMENT_LEN: u32 = 32;
+/// Maximum length of an escrow release proof, in bytes (issue #1094).
+pub const MAX_ESCROW_PROOF_LEN: u32 = 256;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -126,6 +133,16 @@ pub enum SbtError {
     TooManyComponents = 30,
     /// The composition graph exceeds the maximum nesting depth (issue #782).
     CompositionTooDeep = 31,
+    /// The composition graph contains a cycle or self-reference (issue #782).
+    InvalidCompositionGraph = 32,
+    /// Escrow conditions must be a 32-byte SHA-256 commitment (issue #1094).
+    InvalidCommitment = 33,
+    /// An escrow release proof was empty (issue #1094).
+    EmptyProof = 34,
+    /// An escrow release proof exceeds `MAX_ESCROW_PROOF_LEN` (issue #1094).
+    ProofTooLarge = 35,
+    /// The escrow release proof does not match the escrow commitment (issue #1094).
+    InvalidProof = 36,
 }
 
 /// Storage key discriminants. All per-token state is keyed by `sbt_id`.
@@ -461,7 +478,7 @@ impl SbtContract {
         // Validate fractions sum to 10000 basis points
         let mut total: u64 = 0;
         for fraction in fractions.iter() {
-            total = total.saturating_add(*fraction);
+            total = total.saturating_add(fraction);
         }
         if total != TOTAL_BASIS_POINTS {
             panic_with_error!(&env, SbtError::InvalidFractionSum);
@@ -483,7 +500,7 @@ impl SbtContract {
             let history_entry = OwnershipHistoryEntry {
                 sbt_id,
                 holder: holder.clone(),
-                fraction: *fraction,
+                fraction,
                 action: OwnershipAction::Created,
                 at: env.ledger().timestamp(),
             };
@@ -510,12 +527,18 @@ impl SbtContract {
 
     // ---- #46: SBT Escrow for Conditional Transfer ----
 
-    /// Place an SBT in escrow with conditions for release.
+    /// Place an SBT in escrow with a release commitment.
+    ///
+    /// `conditions` must be the 32-byte SHA-256 digest of the release proof
+    /// (see `release_sbt_from_escrow`).
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) -> u64 {
         Self::require_owner(&env, sbt_id);
 
         if env.storage().persistent().has(&DataKey::Escrow(sbt_id)) {
             panic_with_error!(&env, SbtError::AlreadyInEscrow);
+        }
+        if conditions.len() != ESCROW_COMMITMENT_LEN {
+            panic_with_error!(&env, SbtError::InvalidCommitment);
         }
 
         let escrow_id: u64 = env
@@ -546,9 +569,14 @@ impl SbtContract {
         escrow_id
     }
 
-    /// Release an SBT from escrow after conditions are satisfied.
+    /// Release an SBT from escrow by presenting its release proof.
+    ///
+    /// The proof is the preimage of the escrow's commitment: `sha256(proof)`
+    /// must equal the 32-byte `conditions` stored by `escrow_sbt`. A proof is
+    /// 1 to `MAX_ESCROW_PROOF_LEN` bytes. The escrow agent must authorize the
+    /// call. An escrow releases at most once, so a replayed proof is rejected.
     pub fn release_sbt_from_escrow(env: Env, sbt_id: u64, proof: Bytes) {
-        let escrow: EscrowRecord = env
+        let mut escrow: EscrowRecord = env
             .storage()
             .persistent()
             .get(&DataKey::Escrow(sbt_id))
@@ -556,19 +584,28 @@ impl SbtContract {
 
         escrow.escrow_agent.require_auth();
 
+        if escrow.released {
+            panic_with_error!(&env, SbtError::CredentialAlreadyReleased);
+        }
         if proof.is_empty() {
-            panic_with_error!(&env, SbtError::EscrowConditionsNotMet);
+            panic_with_error!(&env, SbtError::EmptyProof);
+        }
+        if proof.len() > MAX_ESCROW_PROOF_LEN {
+            panic_with_error!(&env, SbtError::ProofTooLarge);
         }
 
-        let mut updated_escrow = escrow.clone();
-        updated_escrow.released = true;
+        let digest: Bytes = env.crypto().sha256(&proof).into();
+        if digest != escrow.conditions {
+            panic_with_error!(&env, SbtError::InvalidProof);
+        }
 
+        escrow.released = true;
         env.storage()
             .persistent()
-            .set(&DataKey::Escrow(sbt_id), &updated_escrow);
+            .set(&DataKey::Escrow(sbt_id), &escrow);
 
         env.events()
-            .publish((ESCROW_RELEASED_TOPIC,), (updated_escrow.escrow_id, sbt_id));
+            .publish((ESCROW_RELEASED_TOPIC,), (escrow.escrow_id, sbt_id));
     }
 
     /// Releases multiple escrowed credentials in one atomic invocation.
@@ -700,7 +737,7 @@ impl SbtContract {
             panic_with_error!(&env, SbtError::TooManyComponents);
         }
         for component_id in component_ids.iter() {
-            Self::load_owner(&env, *component_id);
+            Self::load_owner(&env, component_id);
         }
         env.storage().persistent().set(
             &DataKey::CompositionComponents(sbt_id),
@@ -943,7 +980,7 @@ impl SbtContract {
         Self::load_owner(&env, sbt_id);
 
         // A fractionally-owned SBT has no single holder to reassign.
-        if Self::is_fractional(&env, sbt_id) {
+        if Self::is_fractional(env.clone(), sbt_id) {
             panic_with_error!(&env, SbtError::FractionalOwnershipExists);
         }
 
@@ -1046,7 +1083,7 @@ impl SbtContract {
         let mut visited = Map::new(env);
         let mut pending = Vec::new(env);
         for root in roots.iter() {
-            pending.push_back(*root);
+            pending.push_back(root);
         }
         let mut steps = 0u32;
         while let Some(current) = pending.pop_back() {
@@ -1065,7 +1102,7 @@ impl SbtContract {
                 &DataKey::CompositionComponents(current),
             ) {
                 for component in components.component_ids.iter() {
-                    pending.push_back(*component);
+                    pending.push_back(component);
                 }
             }
         }
@@ -1087,9 +1124,9 @@ impl SbtContract {
             &DataKey::CompositionComponents(current),
         ) {
             for component in components.component_ids.iter() {
-                Self::load_owner(env, *component);
-                resolved.push_back(*component);
-                Self::resolve_composition_inner(env, *component, depth + 1, visited, resolved);
+                Self::load_owner(env, component);
+                resolved.push_back(component);
+                Self::resolve_composition_inner(env, component, depth + 1, visited, resolved);
             }
         }
     }
