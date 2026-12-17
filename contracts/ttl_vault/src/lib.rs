@@ -90,11 +90,14 @@ use types::{
     BENEFICIARY_UPDATED_TOPIC, BENEFICIARY_WATERFALL_TOPIC, BEN_ROTATION_TOPIC, CANCEL_TOPIC,
     CHECKIN_POW_TOPIC, CHECKIN_RATE_LIMITED_TOPIC, CHECK_IN_TOPIC,
     CLAIM_VEST_TOPIC, CLIFF_REACHED_TOPIC, CONDITIONS_ACCEPTED_TOPIC, CONFLICT_EXPIRED_TOPIC,
+    DEFAULT_PASSKEY_RECOVERY_TIMELOCK_SECONDS,
+    WITHDRAWAL_ROLLBACK_WINDOW_SECONDS,
     DELEGATE_BENEFICIARY_TOPIC, DELEGATE_CHECKIN_TOPIC, DEPOSIT_TOPIC, DISPUTE_FILED_TOPIC,
     DISPUTE_RESOLVED_TOPIC, DUPLICATE_VAULT_TOPIC, EXPIRY_WARNING_THRESHOLD,
     HIBERNATION_ENTERED_TOPIC, HIBERNATION_EXITED_TOPIC, INACTIVITY_PENALTY_TOPIC,
     INHERITANCE_TOPIC, INTEGRITY_TOPIC, MAX_CUSTOM_METADATA_LEN, MAX_DESCRIPTION_LEN,
-    MAX_METADATA_LEN, MAX_NAME_LEN, MAX_NOTES_LEN, META_REVERT_TOPIC, META_VERSION_TOPIC,
+    MAX_METADATA_LEN, MAX_NAME_LEN, MAX_NOTES_LEN, MAX_PASSKEY_RECOVERY_TIMELOCK_SECONDS,
+    META_REVERT_TOPIC, META_VERSION_TOPIC, MIN_PASSKEY_RECOVERY_TIMELOCK_SECONDS,
     MIN_THRESHOLD_REDISTRIBUTE_TOPIC, MIN_THRESHOLD_SET_TOPIC, MIN_THRESHOLD_SKIP_TOPIC,
     MULTISIG_APPROVED_TOPIC, MULTISIG_CONFIG_TOPIC, MULTISIG_EXECUTED_TOPIC,
     MULTISIG_PROPOSAL_EXPIRY, MULTISIG_PROPOSED_TOPIC, MULTISIG_REJECTED_TOPIC,
@@ -104,7 +107,9 @@ use types::{
     PASSKEY_DELEGATED_TOPIC, PASSKEY_DELEGATION_REVOKED_TOPIC, PASSKEY_ESCROWED_TOPIC,
     PASSKEY_ESCROW_CANCELLED_TOPIC, PASSKEY_ESCROW_RELEASED_TOPIC, PASSKEY_EXPIRY_EXTENDED_TOPIC,
     PASSKEY_EXPIRY_WARNING_TOPIC, PASSKEY_LOCKOUT_TOPIC, PASSKEY_RECOVERED_TOPIC,
-    PASSKEY_RECOVERY_INITIATED_TOPIC, PASSKEY_ROTATION_ENFORCED_TOPIC,
+    PASSKEY_RECOVERY_CANCELLED_TOPIC, PASSKEY_RECOVERY_EXPIRED_TOPIC,
+    PASSKEY_RECOVERY_INITIATED_TOPIC, PASSKEY_RECOVERY_PENDING_TOPIC,
+    PASSKEY_RECOVERY_WINDOW_SECONDS, PASSKEY_ROTATION_ENFORCED_TOPIC,
     PASSKEY_ROTATION_REQUIRED_TOPIC, PASSKEY_UNLOCKED_TOPIC, PASSKEY_USAGE_TOPIC, PAUSE_TOPIC,
     PAUSE_VAULT_TOPIC, PING_EXPIRY_TOPIC, POOL_CREATED_TOPIC, PROOF_OF_LIFE_TOPIC,
     RECOVERY_EXTEND_TOPIC, RELEASE_TOPIC, RELEASE_VOTE_PASSED_TOPIC, RELEASE_VOTE_TOPIC,
@@ -146,6 +151,7 @@ use types::{
     PasskeyLockout,
     PasskeyRecoveryRequest,
     PasskeyRotationPolicy,
+    PendingPasskeyRecovery,
     ProtocolConfig,
     ReleaseTrigger,
     TwoFactorConfigData,
@@ -290,9 +296,15 @@ mod slice_failover_tests;
 // #[cfg(test)]
 // mod upgrade_simulation_tests;
 #[cfg(test)]
+mod passkey_recovery_hardening_tests;
+#[cfg(test)]
+mod passkey_rotation_timestamp_tests;
+#[cfg(test)]
 mod upgrade_validation_tests;
 #[cfg(test)]
 mod withdrawal_escrow_tests;
+#[cfg(test)]
+mod withdrawal_rollback_backing_tests;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]
@@ -410,7 +422,7 @@ fn vault_ttl_ledgers(check_in_interval: u64) -> u32 {
     ledgers.clamp(VAULT_TTL_LEDGERS, MAX_PERSISTENT_TTL)
 }
 
-#[contracterror(export = false)]
+#[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum ContractError {
@@ -647,6 +659,14 @@ pub enum ContractError {
     RecoveryRequestExpired = 176,
     RecoveryAlreadyCompleted = 177,
     InvalidRecoveryState = 178,
+    /// Issue #1048: no pending passkey recovery request exists for the vault.
+    RecoveryRequestNotFound = 179,
+    /// Issue #1048: the recovery request has not expired yet.
+    RecoveryNotExpired = 180,
+    /// Issue #1049: the recovery timelock has not elapsed, so the passkey cannot activate yet.
+    RecoveryTimelockActive = 181,
+    /// Issue #1050: no unconsumed withdrawal within the rollback window covers this amount.
+    NoRollbackableWithdrawal = 182,
 }
 
 #[contract]
