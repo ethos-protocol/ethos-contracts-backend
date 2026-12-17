@@ -203,6 +203,8 @@ use types::{
     VESTING_STAGGER_TOPIC,
     WITHDRAWAL_ESCROW_CREATED_TOPIC,
     WITHDRAWAL_ESCROW_VERIFIED_TOPIC,
+    WITHDRAWAL_ESCROW_CANCELLED_TOPIC,
+    WITHDRAWAL_ESCROW_EXPIRED_TOPIC,
     WITHDRAWAL_PROOF_TOPIC,
     WITHDRAWAL_RATE_LIMITED_TOPIC,
     WITHDRAWAL_ROLLBACK_TOPIC,
@@ -293,6 +295,8 @@ mod slice_failover_tests;
 mod upgrade_validation_tests;
 #[cfg(test)]
 mod withdrawal_escrow_tests;
+#[cfg(test)]
+mod release_safety_tests;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]
@@ -410,7 +414,7 @@ fn vault_ttl_ledgers(check_in_interval: u64) -> u32 {
     ledgers.clamp(VAULT_TTL_LEDGERS, MAX_PERSISTENT_TTL)
 }
 
-#[contracterror(export = false)]
+#[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum ContractError {
@@ -647,6 +651,12 @@ pub enum ContractError {
     RecoveryRequestExpired = 176,
     RecoveryAlreadyCompleted = 177,
     InvalidRecoveryState = 178,
+    // Issue #1051: withdrawal escrow reservation errors
+    WithdrawalEscrowExists = 179,
+    WithdrawalEscrowExpired = 180,
+    WithdrawalEscrowNotExpired = 181,
+    // Issue #1053: per-claim spending limit enforcement
+    SpendingLimitExceeded = 182,
 }
 
 #[contract]
