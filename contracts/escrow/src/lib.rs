@@ -6,8 +6,11 @@
 //! versioned encoding instead of an opaque payload. The format is:
 //!
 //! ```text
-//! [version: u8 = 1][count: u32 BE][condition_0][condition_1]...
+//! [version: u8 = 1][count: u64 BE][condition_0][condition_1]...
 //! ```
+//!
+//! `count` must be at most [`MAX_CONDITIONS`]; larger declared counts are rejected
+//! rather than truncated (#1088).
 //!
 //! Each `condition_i` is `[tag: u8][payload]` where `tag` selects the type:
 //!
@@ -22,13 +25,34 @@
 //! conditions can never be silently ignored. `atomic_release_credentials`
 //! re-parses the stored blob and enforces every condition on-chain before
 //! releasing credentials.
+//!
+//! # Admin controls (#1090)
+//!
+//! `initialize(admin)` sets the admin once and requires the admin's
+//! authorization. The admin can `pause` and `unpause` escrow creation and
+//! release, and can `upgrade` the contract WASM. While paused, `escrow_sbt`
+//! and `atomic_release_credentials` panic.
 
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Symbol, Vec};
+use soroban_sdk::xdr::{FromXdr, ToXdr};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, ContractExecutable,
+    Env, Symbol, Vec,
+};
 
 const CONDITIONS_VERSION: u8 = 1;
+
+/// Maximum number of conditions a single escrow may declare (#1088).
+pub const MAX_CONDITIONS: u64 = 32;
 const TAG_EXPIRY: u8 = 1;
 const TAG_MIN_TIME: u8 = 2;
 const TAG_REQUIRED_SIGNER: u8 = 3;
+
+/// Event topic emitted when an escrow is created (#1089).
+/// Topics: `(EVENT_CREATED, sbt_id)`; data: `escrow_agent`.
+const EVENT_CREATED: Symbol = symbol_short!("esc_crt");
+/// Event topic emitted when an escrow's credentials are released (#1089).
+/// Topics: `(EVENT_RELEASED, sbt_id)`; data: `escrow_agent`.
+const EVENT_RELEASED: Symbol = symbol_short!("esc_rel");
 
 /// Typed representation of a single escrow release condition.
 #[contracttype]
@@ -48,6 +72,13 @@ pub struct EscrowRecord {
     pub escrow_agent: Address,
     pub conditions: Bytes,
     pub released: bool,
+}
+
+/// Instance-storage keys for admin controls (#1090).
+#[contracttype]
+pub enum DataKey {
+    Admin,
+    Paused,
 }
 
 fn escrow_key(env: &Env, sbt_id: u64) -> Symbol {
@@ -81,9 +112,12 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
         panic!("unsupported escrow conditions version");
     }
 
-    let count = read_u64(conditions, 1) as u32;
+    let count = read_u64(conditions, 1);
+    if count > MAX_CONDITIONS {
+        panic!("too many escrow conditions");
+    }
     let mut offset: u32 = 9;
-    let mut i: u32 = 0;
+    let mut i: u64 = 0;
     while i < count {
         let tag = conditions.get(offset).unwrap();
         offset += 1;
@@ -99,15 +133,22 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
                 parsed.push_back(EscrowCondition::MinTime(t));
             }
             TAG_REQUIRED_SIGNER => {
-                let signer = Address::from_xdr(env, &conditions.slice(offset..conditions.len()));
+                let signer = Address::from_xdr(env, &conditions.slice(offset..conditions.len()))
+                    .unwrap_or_else(|_| panic!("invalid escrow signer address"));
                 // Address XDR length is variable; recompute the consumed bytes.
-                let consumed = signer.to_xdr(env).len();
+                let consumed = signer.clone().to_xdr(env).len();
                 offset += consumed;
                 parsed.push_back(EscrowCondition::RequiredSigner(signer));
             }
             _ => panic!("unknown escrow condition tag"),
         }
         i += 1;
+    }
+
+    // Reject bytes appended after the declared conditions (#1087). Without
+    // this check the blob would be accepted with unparsed data attached.
+    if offset != conditions.len() {
+        panic!("escrow conditions have trailing bytes");
     }
 
     parsed
@@ -156,6 +197,7 @@ impl EscrowContract {
     /// documented at the top of this module; it is validated eagerly here so
     /// malformed blobs are rejected at creation time.
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) {
+        ensure_not_paused(&env);
         escrow_agent.require_auth();
         // Validate the schema up front; panics on malformed conditions.
         let _ = parse_conditions(&env, &conditions);
@@ -165,12 +207,17 @@ impl EscrowContract {
             conditions,
             released: false,
         };
-        env.storage().persistent().set(&escrow_key(&env, sbt_id), &record);
+        env.storage()
+            .persistent()
+            .set(&escrow_key(&env, sbt_id), &record);
+        env.events()
+            .publish((EVENT_CREATED, sbt_id), record.escrow_agent.clone());
     }
 
     /// Release credentials for `sbt_id`. Every stored condition is evaluated
     /// on-chain before the release is recorded.
     pub fn atomic_release_credentials(env: Env, sbt_id: u64, signers: Vec<Address>) {
+        ensure_not_paused(&env);
         let key = escrow_key(&env, sbt_id);
         let mut record: EscrowRecord = env
             .storage()
@@ -187,18 +234,86 @@ impl EscrowContract {
 
         record.released = true;
         env.storage().persistent().set(&key, &record);
+        env.events()
+            .publish((EVENT_RELEASED, sbt_id), record.escrow_agent.clone());
     }
+
+    /// Set the admin that controls pause and upgrade. Callable once; the
+    /// admin must authorize the call so nobody else can claim the role.
+    /// Deployments that never call this keep working, but cannot be paused
+    /// or upgraded through this contract.
+    pub fn initialize(env: Env, admin: Address) {
+        if env.storage().instance().has(&DataKey::Admin) {
+            panic!("escrow already initialized");
+        }
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Paused, &false);
+    }
+
+    /// Admin-only. Blocks `escrow_sbt` and `atomic_release_credentials` until
+    /// `unpause` is called.
+    pub fn pause(env: Env) {
+        require_admin(&env);
+        env.storage().instance().set(&DataKey::Paused, &true);
+    }
+
+    /// Admin-only. Re-enables escrow creation and release.
+    pub fn unpause(env: Env) {
+        require_admin(&env);
+        env.storage().instance().set(&DataKey::Paused, &false);
+    }
+
+    /// Returns whether escrow creation and release are currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Admin-only. Replaces this contract's WASM with `new_wasm_hash`, which
+    /// must already be uploaded to the ledger.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        require_admin(&env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+    }
+}
+
+/// Panics when the contract is paused.
+fn ensure_not_paused(env: &Env) {
+    let paused: bool = env
+        .storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false);
+    if paused {
+        panic!("escrow contract is paused");
+    }
+}
+
+/// Requires the stored admin to authorize the call and returns it.
+fn require_admin(env: &Env) -> Address {
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .expect("escrow not initialized");
+    admin.require_auth();
+    admin
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
+    use soroban_sdk::IntoVal;
 
     fn encode(env: &Env, conditions: &[EscrowCondition]) -> Bytes {
         let mut bytes = Bytes::new(env);
         bytes.push_back(CONDITIONS_VERSION);
-        let mut count: u64 = conditions.len() as u64;
+        let count: u64 = conditions.len() as u64;
         let mut i = 0;
         while i < 8 {
             bytes.push_back(((count >> (56 - i * 8)) & 0xff) as u8);
@@ -216,7 +331,7 @@ mod test {
                 }
                 EscrowCondition::RequiredSigner(addr) => {
                     bytes.push_back(TAG_REQUIRED_SIGNER);
-                    bytes.append(&addr.to_xdr(env));
+                    bytes.append(&addr.clone().to_xdr(env));
                 }
             }
         }
@@ -237,6 +352,43 @@ mod test {
         let conditions = Bytes::new(&env);
         let signers: Vec<Address> = Vec::new(&env);
         evaluate_conditions(&env, &conditions, &signers);
+    }
+
+    #[test]
+    #[should_panic(expected = "too many escrow conditions")]
+    fn oversized_condition_count_rejected() {
+        let env = Env::default();
+        // Declared count 2^32 + 1: a u32 truncation would read it as 1 and
+        // silently accept the blob.
+        let mut conditions = Bytes::new(&env);
+        conditions.push_back(CONDITIONS_VERSION);
+        for byte in ((1u64 << 32) + 1).to_be_bytes() {
+            conditions.push_back(byte);
+        }
+        conditions.push_back(TAG_EXPIRY);
+        push_u64(&mut conditions, 200);
+        parse_conditions(&env, &conditions);
+    }
+
+    #[test]
+    fn condition_count_at_maximum_accepted() {
+        let env = Env::default();
+        let mut list: std::vec::Vec<EscrowCondition> = std::vec::Vec::new();
+        for _ in 0..MAX_CONDITIONS {
+            list.push(EscrowCondition::MinTime(0));
+        }
+        let conditions = encode(&env, &list);
+        let parsed = parse_conditions(&env, &conditions);
+        assert_eq!(parsed.len() as u64, MAX_CONDITIONS);
+    }
+
+    #[test]
+    #[should_panic(expected = "escrow conditions have trailing bytes")]
+    fn trailing_bytes_after_declared_conditions_rejected() {
+        let env = Env::default();
+        let mut conditions = encode(&env, &[EscrowCondition::Expiry(200)]);
+        conditions.push_back(0xff);
+        parse_conditions(&env, &conditions);
     }
 
     #[test]
@@ -286,6 +438,111 @@ mod test {
         let mut ok_signers: Vec<Address> = Vec::new(&env);
         ok_signers.push_back(required);
         evaluate_conditions(&env, &conditions, &ok_signers);
+    }
+
+    #[test]
+    fn create_and_release_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(100);
+        let agent = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+
+        client.escrow_sbt(&7, &agent, &Bytes::new(&env));
+        let created = soroban_sdk::vec![
+            &env,
+            (
+                contract_id.clone(),
+                soroban_sdk::vec![&env, EVENT_CREATED.into_val(&env), 7u64.into_val(&env)],
+                agent.clone().into_val(&env),
+            )
+        ];
+        assert!(env.events().all() == created);
+
+        let signers: Vec<Address> = Vec::new(&env);
+        client.atomic_release_credentials(&7, &signers);
+        let released = soroban_sdk::vec![
+            &env,
+            (
+                contract_id.clone(),
+                soroban_sdk::vec![&env, EVENT_RELEASED.into_val(&env), 7u64.into_val(&env)],
+                agent.clone().into_val(&env),
+            )
+        ];
+        assert!(env.events().all() == released);
+    }
+
+    #[test]
+    fn initialize_sets_unpaused_and_rejects_second_call() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+
+        assert!(!client.is_paused());
+        client.initialize(&admin);
+        assert!(!client.is_paused());
+        assert!(client.try_initialize(&admin).is_err());
+    }
+
+    #[test]
+    fn admin_controls_require_initialization() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+        assert!(client.try_pause().is_err());
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn paused_contract_blocks_create_and_release() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(100);
+        let admin = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        client.pause();
+        assert!(client.is_paused());
+        assert!(client
+            .try_escrow_sbt(&2, &agent, &Bytes::new(&env))
+            .is_err());
+
+        client.unpause();
+        assert!(!client.is_paused());
+        client.escrow_sbt(&1, &agent, &Bytes::new(&env));
+
+        client.pause();
+        let signers: Vec<Address> = Vec::new(&env);
+        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
+
+        client.unpause();
+        client.atomic_release_credentials(&1, &signers);
+    }
+
+    #[test]
+    fn pause_and_upgrade_require_admin_auth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        // Drop the blanket mock so admin-gated calls carry no authorization.
+        env.mock_auths(&[]);
+        assert!(client.try_pause().is_err());
+        assert!(!client.is_paused());
+        assert!(client.try_unpause().is_err());
+        assert!(client
+            .try_upgrade(&BytesN::from_array(&env, &[0u8; 32]))
+            .is_err());
     }
 
     #[test]
