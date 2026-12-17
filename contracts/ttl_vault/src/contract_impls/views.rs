@@ -958,6 +958,26 @@ impl TtlVaultContract {
             return Err(ContractError::InvalidAmount);
         }
 
+        // Issue #1069: a winning bid is written into the vault's beneficiary split at
+        // finalisation, so the bidder must already be an eligible beneficiary.
+        let vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        if bidder == vault.owner {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        if !aml::check_compliance(&env, &bidder) {
+            return Err(ContractError::AmlFlaggedAddress);
+        }
+        let already_listed = vault.beneficiaries.iter().any(|e| e.address == bidder);
+        if !already_listed && vault.beneficiaries.len() >= MAX_BENEFICIARIES {
+            return Err(ContractError::BeneficiaryCapacityExceeded);
+        }
+
+        // Issue #1070: bound the bid list so storage and reads stay bounded.
+        let max_bids = Self::get_max_auction_bids(env.clone());
+        if auction.bids.len() >= max_bids {
+            return Err(ContractError::AuctionBidLimitReached);
+        }
+
         let bid = BeneficiaryAuctionBid {
             auction_id: auction.auction_id,
             bidder: bidder.clone(),
@@ -980,6 +1000,33 @@ impl TtlVaultContract {
         env.events()
             .publish((AUCTION_BID_TOPIC, vault_id), (bidder, bid_amount));
         Ok(())
+    }
+
+    /// Sets the maximum number of bids a beneficiary auction may hold - Issue #1070.
+    ///
+    /// Admin-only. Applies to bids placed after the change; existing bids are kept.
+    /// A value of 0 is rejected, since it would make every auction unbiddable.
+    pub fn set_max_auction_bids(env: Env, limit: u32) -> Result<(), ContractError> {
+        Self::require_admin(&env);
+        if limit == 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxAuctionBids, &limit);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish((AUCTION_BID_CAP_TOPIC,), limit);
+        Ok(())
+    }
+
+    /// Returns the maximum number of bids per beneficiary auction - Issue #1070.
+    pub fn get_max_auction_bids(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxAuctionBids)
+            .unwrap_or(DEFAULT_MAX_AUCTION_BIDS)
     }
 
     /// Get beneficiary auction - Issue #527
@@ -1005,6 +1052,12 @@ impl TtlVaultContract {
             .get::<_, BeneficiaryAuction>(&DataKey::BeneficiaryAuction(vault_id))
             .ok_or(ContractError::AuctionNotFound)?;
 
+        // One-shot: a second call must not re-run winner selection or re-apply
+        // the allocation (Issue #1068).
+        if auction.finalized {
+            return Err(ContractError::AuctionAlreadyFinalized);
+        }
+
         let now = env.ledger().timestamp() as u64;
         if now < auction.end_time {
             return Err(ContractError::AuctionNotEnded);
@@ -1018,21 +1071,34 @@ impl TtlVaultContract {
             return Ok(());
         }
 
-        // Find highest bidder
-        let winner_idx = auction
-            .bids
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, bid)| bid.bid_amount)
-            .map(|(idx, _)| idx)
-            .ok_or(ContractError::AuctionNotFound)?;
+        // Highest bid wins. Equal bids are settled in favour of the earliest
+        // bid: a later bid only replaces the current leader if it is strictly
+        // higher. (`Iterator::max_by_key` would return the last maximal element.)
+        let mut leading: Option<BeneficiaryAuctionBid> = None;
+        for bid in auction.bids.iter() {
+            let is_new_leader = match &leading {
+                Some(current) => bid.bid_amount > current.bid_amount,
+                None => true,
+            };
+            if is_new_leader {
+                leading = Some(bid);
+            }
+        }
+        let winner = leading.ok_or(ContractError::AuctionNotFound)?.bidder;
 
-        let winner = auction
-            .bids
-            .get(winner_idx.try_into().unwrap())
-            .unwrap()
-            .bidder
-            .clone();
+        // Issue #1069: the winning allocation takes effect on the vault's split.
+        // The new split is fully computed (and validated) before any write, so a
+        // failure leaves both the vault and the auction untouched.
+        let mut vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let split =
+            Self::apply_auction_allocation(&env, &vault, &winner, auction.total_allocation_bps)?;
+
+        vault.beneficiaries = split.clone();
+        Self::save_vault(&env, vault_id, &vault);
+
         auction.winner = Some(winner.clone());
         auction.finalized = true;
 
@@ -1046,8 +1112,82 @@ impl TtlVaultContract {
         );
 
         env.events()
+            .publish((SET_BENEFICIARIES_TOPIC, vault_id), split);
+        env.events()
             .publish((AUCTION_FINALIZED_TOPIC, vault_id), winner);
         Ok(())
+    }
+
+    /// Computes a vault's beneficiary split after a beneficiary auction is won - Issue #1069.
+    ///
+    /// The winner receives `alloc_bps`. Each existing beneficiary keeps its share of the
+    /// remaining `10_000 - alloc_bps`, scaled with floor division. The rounding remainder
+    /// goes to the winner, so the result always sums to exactly 10_000. A vault with no
+    /// explicit split is treated as 100% to its primary beneficiary. If the winner is
+    /// already in the split, their share is merged into their existing entry.
+    ///
+    /// Pure computation: nothing is written, so callers can fail without side effects.
+    fn apply_auction_allocation(
+        env: &Env,
+        vault: &Vault,
+        winner: &Address,
+        alloc_bps: u32,
+    ) -> Result<Vec<BeneficiaryEntry>, ContractError> {
+        if alloc_bps == 0 || alloc_bps > 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
+        let base: Vec<BeneficiaryEntry> = if vault.beneficiaries.is_empty() {
+            let mut primary_only = Vec::new(env);
+            primary_only.push_back(BeneficiaryEntry {
+                address: vault.beneficiary.clone(),
+                bps: 10_000,
+                minimum_threshold: 0,
+            });
+            primary_only
+        } else {
+            vault.beneficiaries.clone()
+        };
+
+        let base_total: u32 = base.iter().map(|e| e.bps).sum();
+        if base_total != 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
+        let retained_bps = 10_000 - alloc_bps;
+        // Both factors are <= 10_000, so the product fits in u32.
+        let scale = |bps: u32| -> u32 { bps * retained_bps / 10_000 };
+        let distributed: u32 = base.iter().map(|e| scale(e.bps)).sum();
+        let winner_share = alloc_bps + (retained_bps - distributed);
+
+        let mut split: Vec<BeneficiaryEntry> = Vec::new(env);
+        let mut winner_listed = false;
+        for entry in base.iter() {
+            let mut bps = scale(entry.bps);
+            if entry.address == *winner {
+                winner_listed = true;
+                bps += winner_share;
+            }
+            if bps > 0 {
+                split.push_back(BeneficiaryEntry {
+                    address: entry.address,
+                    bps,
+                    minimum_threshold: entry.minimum_threshold,
+                });
+            }
+        }
+        if !winner_listed {
+            split.push_back(BeneficiaryEntry {
+                address: winner.clone(),
+                bps: winner_share,
+                minimum_threshold: 0,
+            });
+        }
+
+        if split.len() > MAX_BENEFICIARIES {
+            return Err(ContractError::BeneficiaryCapacityExceeded);
+        }
+        Ok(split)
     }
 
     /// Extends passkey expiry - Issue #396
