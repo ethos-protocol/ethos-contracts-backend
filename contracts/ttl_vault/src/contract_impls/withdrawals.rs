@@ -524,6 +524,7 @@ impl TtlVaultContract {
             vault_ttl_ledgers(vault.check_in_interval as u64),
         );
 
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "withdrawal_rate_limit");
         Ok(())
     }
 
@@ -700,7 +701,7 @@ impl TtlVaultContract {
         for cond in conditions.iter() {
             match cond {
                 ReleaseCondition::TTLExpiry => {
-                    if Self::is_expired(env.clone(), vault_id) {
+                    if Self::is_expired(env.clone(), vault_id).unwrap_or(false) {
                         condition_met = true;
                     }
                 }
@@ -736,7 +737,7 @@ impl TtlVaultContract {
         // Note: release entrypoint is for the Expiry trigger and thus requires expiry,
         // but manual release can occur at arbitrary times.
         // Here we keep the existing expiry gate.
-        if !Self::is_expired(env.clone(), vault_id) {
+        if !Self::is_expired(env.clone(), vault_id).unwrap_or(false) {
             panic_with_error!(&env, ContractError::NotExpired);
         }
 
@@ -771,7 +772,7 @@ impl TtlVaultContract {
         // Beneficiary veto of owner-defined release conditions (Issue: beneficiary veto before expiry).
         // Block `trigger_release*` only if veto was set and vault has not yet expired.
         // (This is also harmless for expiry-triggered releases, since those require expiry.)
-        if !Self::is_expired(env.clone(), vault_id) {
+        if !Self::is_expired(env.clone(), vault_id).unwrap_or(false) {
             let vetoed: bool = env
                 .storage()
                 .persistent()
@@ -1309,7 +1310,7 @@ impl TtlVaultContract {
         if vault.status != ReleaseStatus::Locked {
             return Err(ContractError::AlreadyReleased);
         }
-        if Self::is_expired(env.clone(), vault_id) {
+        if Self::is_expired(env.clone(), vault_id).unwrap_or(false) {
             return Err(ContractError::VaultExpired);
         }
         if vault.balance < amount {
