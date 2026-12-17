@@ -475,9 +475,14 @@ impl TtlVaultContract {
     /// * `ContractError::AlreadyReleased` - If vault is not in Released status
     /// * `ContractError::NothingToClaimYet` - If no missed installments to catch up on
     /// * `ContractError::VestingAlreadyComplete` - If all installments already claimed
-    pub fn claim_catchup_vesting(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_catchup_vesting(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -657,9 +662,14 @@ impl TtlVaultContract {
     /// * `ContractError::NothingToClaimYet` - If no installments available
     /// * `ContractError::VestingAlreadyComplete` - If all installments already claimed
     /// * `ContractError::InsufficientBalance` - If vault balance is too low for bonus
-    pub fn claim_with_bonus(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_with_bonus(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -1737,6 +1747,7 @@ impl TtlVaultContract {
         slice_data: Bytes,
     ) -> composition_rules::ValidationResult {
         composition_rules::validate_slice_with_rules(&env, slice_id, &slice_data)
+            .unwrap_or_else(|_| panic_with_error!(&env, ContractError::InvalidSlice))
     }
 
     /// Retrieve a single composition rule by ID.
@@ -2080,12 +2091,12 @@ impl TtlVaultContract {
         if caller != vault.owner {
             return Err(ContractError::NotOwner);
         }
-        Ok(slice_failover::register_backup_slice(
+        slice_failover::register_backup_slice(
             &env,
             primary_slice_id,
             backup_slice_id,
             failure_threshold,
-        ))
+        )
     }
 
     /// Get the list of backup slices registered for a primary slice.

@@ -239,6 +239,14 @@ mod composition_rules_tests;
 mod invariant_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod pause_gating_tests;
+#[cfg(test)]
+mod balance_conservation_tests;
+#[cfg(test)]
+mod ttl_borrow_repay_cap_tests;
+#[cfg(test)]
+mod payout_trigger_policy_tests;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]
@@ -410,7 +418,7 @@ fn vault_ttl_ledgers(check_in_interval: u64) -> u32 {
     ledgers.clamp(VAULT_TTL_LEDGERS, MAX_PERSISTENT_TTL)
 }
 
-#[contracterror(export = false)]
+#[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum ContractError {

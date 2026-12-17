@@ -158,6 +158,7 @@ impl TtlVaultContract {
         schedule_id: u32,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let mut vault = Self::load_vault(&env, vault_id);
         if caller != vault.owner {
@@ -519,9 +520,14 @@ impl TtlVaultContract {
     /// * `ContractError::NothingToClaimYet` - If no new installments are available
     /// * `ContractError::VestingAlreadyComplete` - If all installments have been claimed
     /// * `ContractError::InsufficientBalance` - If vault balance is insufficient
-    pub fn claim_vested_installment(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_vested_installment(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         // Cannot claim from cancelled vault
         if vault.status == ReleaseStatus::Cancelled {
@@ -1613,9 +1619,14 @@ impl TtlVaultContract {
     /// * `ContractError::MilestoneVestingNotFound` - If no milestone vesting schedule exists
     /// * `ContractError::NoClaimableMilestones` - If no milestones are ready to claim
     /// * `ContractError::InsufficientBalance` - If vault balance is insufficient
-    pub fn claim_milestone_installments(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_milestone_installments(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);

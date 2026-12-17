@@ -76,6 +76,7 @@ impl TtlVaultContract {
     }
 
     pub fn execute_approved_withdrawal(env: Env, vault_id: u64) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         let req: WithdrawalApprovalRequest = env
             .storage()
             .persistent()
@@ -473,6 +474,24 @@ impl TtlVaultContract {
             .get(&DataKey::Vault(vault_id))
             // Issue #558: inactive vaults may be stored compressed; decode on demand.
             .or_else(|| vault_compression::load_decompressed(env, vault_id))
+    }
+
+    /// Authorises a payout trigger (Issue #1058).
+    ///
+    /// Only the vault owner or the address that receives the payout may trigger
+    /// it. The caller must authorise the call, and any other caller is rejected
+    /// with `NotBeneficiary`. Funds always go to `recipient`, so this check
+    /// controls only who can choose when a payout happens.
+    fn assert_payout_caller(
+        vault: &Vault,
+        caller: &Address,
+        recipient: &Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        if caller != &vault.owner && caller != recipient {
+            return Err(ContractError::NotBeneficiary);
+        }
+        Ok(())
     }
 
     fn load_owner_vault_ids(env: &Env, owner: &Address) -> Vec<u64> {
