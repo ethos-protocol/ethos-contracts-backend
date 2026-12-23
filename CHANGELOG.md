@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Retry with exponential back-off and equal jitter for idempotent requests (GET, PUT, DELETE) in the TypeScript client. Configurable via `ClientOptions.retry` (`maxAttempts`, `baseDelayMs`, `maxDelayMs`, `multiplier`, `retryOnStatus`). `Retry-After` response headers are honoured. POST and PATCH are intentionally excluded (#1167).
+
+### Fixed
+- Removed duplicate `delete` block for `DELETE /api/vaults/{vault_id}/reminder-preferences` in `docs/openapi.yaml` that caused a TypeScript compilation error when the client was regenerated (#1167).
+
 ### Security
 - Require vault owner authorisation for `create_vault_snapshot` (#1071).
 - Expire pending admin transfer proposals after 7 days and add
