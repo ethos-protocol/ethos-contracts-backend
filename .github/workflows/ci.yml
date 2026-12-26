@@ -43,6 +43,7 @@ jobs:
     name: Test & Lint
     # Pinned: ubuntu-latest (26.04) no longer ships libxmlsec1-openssl.
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -130,6 +131,7 @@ jobs:
   script-lint:
     name: Script Lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
 
@@ -323,6 +325,7 @@ jobs:
   escrow-tests:
     name: Escrow Tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -334,6 +337,7 @@ jobs:
   insurance-pool-tests:
     name: Insurance Pool Tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
