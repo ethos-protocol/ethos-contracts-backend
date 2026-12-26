@@ -2,9 +2,13 @@
 // Do not edit by hand. Run `node scripts/generate_ts_client.mjs` to regenerate.
 // Covers 164 operations.
 
+export const DEFAULT_TIMEOUT_MS = 30_000;
+
 export interface ClientOptions {
   baseUrl?: string;
   token?: string;
+  /** Per-request timeout in milliseconds. Defaults to DEFAULT_TIMEOUT_MS; set to 0 to disable. */
+  timeoutMs?: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -49,11 +53,13 @@ export class ApiError extends Error {
 
 export class EthosApiClient {
   readonly baseUrl: string;
+  readonly timeoutMs: number;
   private readonly token?: string;
 
   constructor(opts: ClientOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? "http://localhost:3000").replace(/\/$/, "");
     this.token = opts.token;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   private async request(url: string, method: string, body: unknown, init?: RequestInit): Promise<Response> {
