@@ -8,6 +8,11 @@
  * types are surfaced as `unknown` — this generator covers the call surface,
  * not full schema codegen.
  *
+ * Issue #1167 — idempotent methods (GET, PUT, DELETE) are routed through
+ * `requestWithRetry`, which applies exponential back-off with equal jitter.
+ * Non-idempotent methods (POST, PATCH) continue to use the bare `request`
+ * helper so they are never replayed.
+ *
  * Usage: node scripts/generate_ts_client.mjs [--check]
  *   --check  fail if the committed client is stale instead of writing it.
  */
@@ -18,6 +23,8 @@ import { dirname, join } from "node:path";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = join(repoRoot, "clients/typescript/src/client.ts");
 const HTTP_METHODS = ["get", "put", "post", "delete", "patch"];
+// HTTP methods that are safe to retry automatically (idempotent by RFC 9110).
+const IDEMPOTENT_METHODS = new Set(["get", "put", "delete"]);
 const checkOnly = process.argv.includes("--check");
 
 function parsePaths(yaml) {
@@ -81,9 +88,14 @@ function renderMethod({ path, method, operationId }) {
     "`${this.baseUrl}" +
     path.replace(/\{([^}]+)\}/g, (_, p) => "${encodeURIComponent(" + toCamel(p) + ")}") +
     "`";
+  // Idempotent methods go through the retry wrapper; non-idempotent ones use
+  // the bare `request` helper so they are never accidentally replayed.
+  const dispatchMethod = IDEMPOTENT_METHODS.has(method)
+    ? "this.requestWithRetry"
+    : "this.request";
   return `  /** ${method.toUpperCase()} ${path} */
   ${operationId}(${args.join(", ")}): Promise<Response> {
-    return this.request(${template}, "${method.toUpperCase()}"${hasBody ? ", body" : ", undefined"}, init);
+    return ${dispatchMethod}(${template}, "${method.toUpperCase()}"${hasBody ? ", body" : ", undefined"}, init);
   }`;
 }
 
@@ -149,6 +161,7 @@ export class EthosApiClient {
   readonly baseUrl: string;
   readonly timeoutMs: number;
   private readonly token?: string;
+  private readonly retry: Required<RetryOptions>;
 
   constructor(opts: ClientOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? "http://localhost:3000").replace(/\\/$/, "");
@@ -172,7 +185,95 @@ export class EthosApiClient {
     throw new ApiError(response.status, errorCode(errorBody, response.status), errorBody);
   }
 
+  /**
+   * Wraps \`request\` with exponential back-off + equal jitter for idempotent
+   * HTTP methods (GET, PUT, DELETE).
+   *
+   * Equal jitter: delay = cap/2 + random(0, cap/2), where
+   *   cap = min(baseDelayMs * multiplier^(attempt-1), maxDelayMs).
+   * This keeps a floor under the delay so retries are never bunched together
+   * at zero, while still spreading them out enough to avoid thundering herds.
+   *
+   * The \`Retry-After\` response header (seconds or HTTP-date) is honoured: when
+   * present its value is used as the delay instead of the computed back-off.
+   *
+   * Network errors (fetch rejects) are retried using the same schedule.
+   */
+  private async requestWithRetry(
+    url: string,
+    method: string,
+    body: unknown,
+    init?: RequestInit,
+  ): Promise<Response> {
+    const { maxAttempts, baseDelayMs, maxDelayMs, multiplier, retryOnStatus } = this.retry;
+
+    let lastResponse: Response | undefined;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let response: Response;
+      try {
+        response = await this.request(url, method, body, init);
+      } catch (err) {
+        // Network-level failure (DNS, connection refused, etc.).
+        if (attempt === maxAttempts) throw err;
+        await sleep(computeDelay(attempt, baseDelayMs, maxDelayMs, multiplier));
+        continue;
+      }
+
+      if (!retryOnStatus.includes(response.status) || attempt === maxAttempts) {
+        return response;
+      }
+
+      lastResponse = response;
+
+      // Honour a Retry-After header when the server sends one.
+      const delay = parseRetryAfter(response.headers.get("retry-after")) ??
+        computeDelay(attempt, baseDelayMs, maxDelayMs, multiplier);
+      await sleep(delay);
+    }
+
+    // Should be unreachable, but satisfies TypeScript's control-flow analysis.
+    return lastResponse!;
+  }
+
 ${ops.map(renderMethod).join("\n\n")}
+}
+
+// ── Helpers (module-private, not exported) ───────────────────────────────────
+
+/**
+ * Computes the equal-jitter back-off delay for a given attempt number.
+ * attempt is 1-indexed (attempt=1 is the first retry, after the initial call).
+ */
+function computeDelay(
+  attempt: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  multiplier: number,
+): number {
+  const cap = Math.min(baseDelayMs * Math.pow(multiplier, attempt - 1), maxDelayMs);
+  // Equal jitter: half the cap is guaranteed, the other half is random.
+  return cap / 2 + Math.random() * (cap / 2);
+}
+
+/**
+ * Parses a \`Retry-After\` header value and returns the wait in milliseconds,
+ * or \`null\` if the header is absent or unparseable.
+ *
+ * Supports both delay-seconds (e.g. "5") and HTTP-date formats.
+ */
+function parseRetryAfter(header: string | null): number | null {
+  if (header === null) return null;
+  const seconds = Number(header.trim());
+  if (!Number.isNaN(seconds) && seconds >= 0) return seconds * 1_000;
+  const date = Date.parse(header);
+  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
+  return null;
+}
+
+/** Resolves after \`ms\` milliseconds. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 `;
 

@@ -2,20 +2,34 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, EthosApiClient } from "./client.js";
 
-test("keeps the bearer token and content type when callers pass headers (#906)", async () => {
-  const seen: Headers[] = [];
-  const original = globalThis.fetch;
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-    seen.push(new Headers(init?.headers));
-    return new Response("{}");
-  }) as typeof fetch;
+// ── Helpers ──────────────────────────────────────────────────────────────────
 
+/** Replace globalThis.fetch for the duration of a callback, then restore it. */
+async function withFetch(
+  fake: (url: string, init?: RequestInit) => Response | Promise<Response>,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const original = globalThis.fetch;
+  globalThis.fetch = fake as typeof fetch;
   try {
-    const client = new EthosApiClient({ baseUrl: "http://localhost:3000", token: "tok" });
-    await client.getHealth({ headers: { "x-trace-id": "abc" } });
+    await fn();
   } finally {
     globalThis.fetch = original;
   }
+}
+
+// ── Pre-existing test (issue #906) ───────────────────────────────────────────
+
+test("keeps the bearer token and content type when callers pass headers (#906)", async () => {
+  const seen: Headers[] = [];
+
+  await withFetch((_url, init) => {
+    seen.push(new Headers(init?.headers));
+    return new Response("{}");
+  }, async () => {
+    const client = new EthosApiClient({ baseUrl: "http://localhost:3000", token: "tok" });
+    await client.getHealth({ headers: { "x-trace-id": "abc" } });
+  });
 
   assert.equal(seen[0].get("authorization"), "Bearer tok");
   assert.equal(seen[0].get("content-type"), "application/json");

@@ -55,6 +55,7 @@ export class EthosApiClient {
   readonly baseUrl: string;
   readonly timeoutMs: number;
   private readonly token?: string;
+  private readonly retry: Required<RetryOptions>;
 
   constructor(opts: ClientOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? "http://localhost:3000").replace(/\/$/, "");
@@ -83,19 +84,75 @@ export class EthosApiClient {
     return this.request(`${this.baseUrl}/fraud/score`, "POST", body, init);
   }
 
+  /**
+   * Wraps `request` with exponential back-off + equal jitter for idempotent
+   * HTTP methods (GET, PUT, DELETE).
+   *
+   * Equal jitter: delay = cap/2 + random(0, cap/2), where
+   *   cap = min(baseDelayMs * multiplier^(attempt-1), maxDelayMs).
+   * This keeps a floor under the delay so retries are never bunched together
+   * at zero, while still spreading them out enough to avoid thundering herds.
+   *
+   * The `Retry-After` response header (seconds or HTTP-date) is honoured: when
+   * present its value is used as the delay instead of the computed back-off.
+   *
+   * Network errors (fetch rejects) are retried using the same schedule.
+   */
+  private async requestWithRetry(
+    url: string,
+    method: string,
+    body: unknown,
+    init?: RequestInit,
+  ): Promise<Response> {
+    const { maxAttempts, baseDelayMs, maxDelayMs, multiplier, retryOnStatus } = this.retry;
+
+    let lastResponse: Response | undefined;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let response: Response;
+      try {
+        response = await this.request(url, method, body, init);
+      } catch (err) {
+        // Network-level failure (DNS, connection refused, etc.).
+        if (attempt === maxAttempts) throw err;
+        await sleep(computeDelay(attempt, baseDelayMs, maxDelayMs, multiplier));
+        continue;
+      }
+
+      if (!retryOnStatus.includes(response.status) || attempt === maxAttempts) {
+        return response;
+      }
+
+      lastResponse = response;
+
+      // Honour a Retry-After header when the server sends one.
+      const delay = parseRetryAfter(response.headers.get("retry-after")) ??
+        computeDelay(attempt, baseDelayMs, maxDelayMs, multiplier);
+      await sleep(delay);
+    }
+
+    // Should be unreachable, but satisfies TypeScript's control-flow analysis.
+    return lastResponse!;
+  }
+
+  /** POST /fraud/score */
+  scoreTransaction(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/fraud/score`, "POST", body, init);
+  }
+
   /** GET /health */
   getHealth(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/health`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/health`, "GET", undefined, init);
   }
 
   /** GET /ready */
   getReady(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/ready`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/ready`, "GET", undefined, init);
   }
 
   /** GET /api/vaults/{vault_id}/reminder-preferences */
   getPreferences(vaultId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/reminder-preferences`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/reminder-preferences`, "GET", undefined, init);
   }
 
   /** POST /api/vaults/{vault_id}/reminder-preferences */
@@ -105,7 +162,7 @@ export class EthosApiClient {
 
   /** DELETE /api/vaults/{vault_id}/reminder-preferences */
   deletePreferences(vaultId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/reminder-preferences`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/reminder-preferences`, "DELETE", undefined, init);
   }
 
   /** POST /api/notifications/register */
@@ -115,22 +172,22 @@ export class EthosApiClient {
 
   /** DELETE /api/notifications/register */
   unregisterDeviceToken(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/notifications/register`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/notifications/register`, "DELETE", undefined, init);
   }
 
   /** GET /api/notifications/preferences */
   getNotificationPreferences(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/notifications/preferences`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/notifications/preferences`, "GET", undefined, init);
   }
 
   /** PUT /api/notifications/preferences */
   updateNotificationPreferences(body?: unknown, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/notifications/preferences`, "PUT", body, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/notifications/preferences`, "PUT", body, init);
   }
 
   /** GET /api/notifications/delivery */
   getNotificationDeliveryLog(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/notifications/delivery`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/notifications/delivery`, "GET", undefined, init);
   }
 
   /** POST /api/tenants */
@@ -140,12 +197,12 @@ export class EthosApiClient {
 
   /** GET /api/tenants/billing */
   getTenantBilling(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/tenants/billing`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/tenants/billing`, "GET", undefined, init);
   }
 
   /** GET /api/tenants/{tenant_id}/vaults */
   getTenantVaults(tenantId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/tenants/${encodeURIComponent(tenantId)}/vaults`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/tenants/${encodeURIComponent(tenantId)}/vaults`, "GET", undefined, init);
   }
 
   /** POST /api/tenants/{tenant_id}/vaults/{vault_id} */
@@ -155,7 +212,7 @@ export class EthosApiClient {
 
   /** GET /api/notifications/unsubscribe */
   unsubscribeReminders(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/notifications/unsubscribe`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/notifications/unsubscribe`, "GET", undefined, init);
   }
 
   /** POST /api/ttl-insurance/purchase */
@@ -165,7 +222,7 @@ export class EthosApiClient {
 
   /** GET /api/ttl-insurance/vaults/{vault_id} */
   getTtlInsurancePolicy(vaultId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/ttl-insurance/vaults/${encodeURIComponent(vaultId)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/ttl-insurance/vaults/${encodeURIComponent(vaultId)}`, "GET", undefined, init);
   }
 
   /** POST /api/vaults/search */
@@ -180,12 +237,12 @@ export class EthosApiClient {
 
   /** GET /api/vaults/{vault_id}/export */
   exportVault(vaultId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/export`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/export`, "GET", undefined, init);
   }
 
   /** GET /api/vaults/{vault_id}/analytics */
   getVaultAnalytics(vaultId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/analytics`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/analytics`, "GET", undefined, init);
   }
 
   /** POST /api/vaults/{vault_id}/share */
@@ -200,7 +257,7 @@ export class EthosApiClient {
 
   /** GET /api/vaults/{vault_id}/backup */
   listVaultBackups(vaultId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/backup`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/backup`, "GET", undefined, init);
   }
 
   /** POST /api/vaults/restore */
@@ -210,7 +267,7 @@ export class EthosApiClient {
 
   /** GET /api/vaults/{vault_id}/simulate-release */
   simulateVaultRelease(vaultId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/simulate-release`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/simulate-release`, "GET", undefined, init);
   }
 
   /** POST /timeseries/ingest */
@@ -245,17 +302,17 @@ export class EthosApiClient {
 
   /** GET /jobs */
   listBulkJobs(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/jobs`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/jobs`, "GET", undefined, init);
   }
 
   /** GET /jobs/{job_id} */
   getBulkJob(jobId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/jobs/${encodeURIComponent(jobId)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/jobs/${encodeURIComponent(jobId)}`, "GET", undefined, init);
   }
 
   /** DELETE /jobs/{job_id} */
   cancelBulkJob(jobId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/jobs/${encodeURIComponent(jobId)}`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/jobs/${encodeURIComponent(jobId)}`, "DELETE", undefined, init);
   }
 
   /** POST /estimate-cost */
@@ -275,12 +332,207 @@ export class EthosApiClient {
 
   /** GET /replay/logs */
   listRequestLogs(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/replay/logs`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/replay/logs`, "GET", undefined, init);
   }
 
   /** GET /replay/logs/{log_id} */
   getRequestLog(logId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/replay/logs/${encodeURIComponent(logId)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/replay/logs/${encodeURIComponent(logId)}`, "GET", undefined, init);
+  }
+
+  /** GET /api/vaults/{vault_id}/2fa/status */
+  getTwoFactorStatus(vaultId: string, init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/2fa/status`, "GET", undefined, init);
+  }
+
+  /** POST /api/vaults/{vault_id}/2fa/enable */
+  enableTwoFactor(vaultId: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/2fa/enable`, "POST", body, init);
+  }
+
+  /** POST /api/vaults/{vault_id}/2fa/verify */
+  verifyTwoFactor(vaultId: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/2fa/verify`, "POST", body, init);
+  }
+
+  /** POST /api/vaults/{vault_id}/2fa/disable */
+  disableTwoFactor(vaultId: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/2fa/disable`, "POST", body, init);
+  }
+
+  /** POST /api/vaults/{vault_id}/2fa/challenge */
+  challengeTwoFactor(vaultId: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/2fa/challenge`, "POST", body, init);
+  }
+
+  /** POST /api/vaults/{vault_id}/2fa/session/clear */
+  clearTwoFactorSession(vaultId: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}/2fa/session/clear`, "POST", body, init);
+  }
+
+  /** GET /aml/check/{address} */
+  screenAmlAddress(address: string, init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/aml/check/${encodeURIComponent(address)}`, "GET", undefined, init);
+  }
+
+  /** GET /aml/flags */
+  listAmlFlags(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/aml/flags`, "GET", undefined, init);
+  }
+
+  /** POST /aml/flags */
+  flagAmlAddress(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/aml/flags`, "POST", body, init);
+  }
+
+  /** DELETE /aml/flags/{address} */
+  unflagAmlAddress(address: string, init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/aml/flags/${encodeURIComponent(address)}`, "DELETE", undefined, init);
+  }
+
+  /** POST /webauthn/register/begin */
+  beginWebAuthnRegistration(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/webauthn/register/begin`, "POST", body, init);
+  }
+
+  /** POST /webauthn/register/complete */
+  completeWebAuthnRegistration(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/webauthn/register/complete`, "POST", body, init);
+  }
+
+  /** POST /webauthn/authenticate/begin */
+  beginWebAuthnAuthentication(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/webauthn/authenticate/begin`, "POST", body, init);
+  }
+
+  /** POST /webauthn/authenticate/complete */
+  completeWebAuthnAuthentication(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/webauthn/authenticate/complete`, "POST", body, init);
+  }
+
+  /** GET /webauthn/credentials/{user_id} */
+  listWebAuthnCredentials(userId: string, init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/webauthn/credentials/${encodeURIComponent(userId)}`, "GET", undefined, init);
+  }
+
+  /** DELETE /webauthn/credentials/{user_id}/{cred_id} */
+  removeWebAuthnCredential(userId: string, credId: string, init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/webauthn/credentials/${encodeURIComponent(userId)}/${encodeURIComponent(credId)}`, "DELETE", undefined, init);
+  }
+
+  /** POST /webauthn/credentials/{user_id}/{cred_id}/backup */
+  addBackupWebAuthnAuthenticator(userId: string, credId: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/webauthn/credentials/${encodeURIComponent(userId)}/${encodeURIComponent(credId)}/backup`, "POST", body, init);
+  }
+
+  /** GET /webhooks */
+  listWebhooks(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/webhooks`, "GET", undefined, init);
+  }
+
+  /** POST /webhooks */
+  registerWebhook(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/webhooks`, "POST", body, init);
+  }
+
+  /** DELETE /webhooks/{id} */
+  deleteWebhook(id: string, init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/webhooks/${encodeURIComponent(id)}`, "DELETE", undefined, init);
+  }
+
+  /** POST /webhooks/verify */
+  verifyWebhookSignature(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/webhooks/verify`, "POST", body, init);
+  }
+
+  /** POST /admin/cost/entries */
+  recordCostEntry(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/cost/entries`, "POST", body, init);
+  }
+
+  /** GET /admin/cost/report */
+  getCostReport(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/report`, "GET", undefined, init);
+  }
+
+  /** POST /admin/cost/allocate */
+  allocateCost(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/cost/allocate`, "POST", body, init);
+  }
+
+  /** POST /admin/cost/budget-thresholds */
+  setCostBudgetThreshold(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/cost/budget-thresholds`, "POST", body, init);
+  }
+
+  /** GET /admin/cost/budget-breaches */
+  getCostBudgetBreaches(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/budget-breaches`, "GET", undefined, init);
+  }
+
+  /** POST /admin/cost/gas */
+  recordGasCost(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/cost/gas`, "POST", body, init);
+  }
+
+  /** GET /admin/cost/gas/report */
+  getGasCostReport(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/gas/report`, "GET", undefined, init);
+  }
+
+  /** GET /admin/cost/dashboard */
+  getCostDashboard(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/dashboard`, "GET", undefined, init);
+  }
+
+  /** GET /admin/cost/optimizations */
+  getCostOptimizationSuggestions(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/optimizations`, "GET", undefined, init);
+  }
+
+  /** POST /admin/dr/actions */
+  requestDrAction(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/dr/actions`, "POST", body, init);
+  }
+
+  /** POST /admin/dr/actions/{token}/confirm */
+  confirmDrAction(token: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/dr/actions/${encodeURIComponent(token)}/confirm`, "POST", body, init);
+  }
+
+  /** GET /admin/dr/rto-rpo */
+  getDrRtoRpo(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/dr/rto-rpo`, "GET", undefined, init);
+  }
+
+  /** GET /admin/dr/test-schedule */
+  getDrTestSchedule(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/dr/test-schedule`, "GET", undefined, init);
+  }
+
+  /** GET /admin/dr/playbooks */
+  listDrPlaybooks(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/dr/playbooks`, "GET", undefined, init);
+  }
+
+  /** GET /admin/flags */
+  listFeatureFlags(init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/flags`, "GET", undefined, init);
+  }
+
+  /** POST /admin/flags */
+  upsertFeatureFlag(body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/flags`, "POST", body, init);
+  }
+
+  /** GET /admin/flags/{key} */
+  getFeatureFlag(key: string, init?: RequestInit): Promise<Response> {
+    return this.requestWithRetry(`${this.baseUrl}/admin/flags/${encodeURIComponent(key)}`, "GET", undefined, init);
+  }
+
+  /** POST /admin/flags/{key}/evaluate */
+  evaluateFeatureFlag(key: string, body?: unknown, init?: RequestInit): Promise<Response> {
+    return this.request(`${this.baseUrl}/admin/flags/${encodeURIComponent(key)}/evaluate`, "POST", body, init);
   }
 
   /** GET /api/vaults/{vault_id}/2fa/status */
@@ -480,7 +732,7 @@ export class EthosApiClient {
 
   /** GET /admin/capabilities */
   getAdminCapabilities(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/capabilities`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/capabilities`, "GET", undefined, init);
   }
 
   /** POST /admin/capabilities */
@@ -495,7 +747,7 @@ export class EthosApiClient {
 
   /** GET /admin/cost/report */
   getAdminCostReport(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/cost/report`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/report`, "GET", undefined, init);
   }
 
   /** POST /admin/cost/allocate */
@@ -510,7 +762,7 @@ export class EthosApiClient {
 
   /** GET /admin/cost/budget-breaches */
   getAdminCostBudgetBreaches(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/cost/budget-breaches`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/budget-breaches`, "GET", undefined, init);
   }
 
   /** POST /admin/cost/gas */
@@ -520,17 +772,17 @@ export class EthosApiClient {
 
   /** GET /admin/cost/gas/report */
   getAdminCostGasReport(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/cost/gas/report`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/gas/report`, "GET", undefined, init);
   }
 
   /** GET /admin/cost/dashboard */
   getAdminCostDashboard(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/cost/dashboard`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/dashboard`, "GET", undefined, init);
   }
 
   /** GET /admin/cost/optimizations */
   getAdminCostOptimizations(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/cost/optimizations`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/cost/optimizations`, "GET", undefined, init);
   }
 
   /** POST /admin/dr/actions */
@@ -545,22 +797,22 @@ export class EthosApiClient {
 
   /** GET /admin/dr/rto-rpo */
   getAdminDrRtoRpo(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/dr/rto-rpo`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/dr/rto-rpo`, "GET", undefined, init);
   }
 
   /** GET /admin/dr/test-schedule */
   getAdminDrTestSchedule(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/dr/test-schedule`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/dr/test-schedule`, "GET", undefined, init);
   }
 
   /** GET /admin/dr/playbooks */
   getAdminDrPlaybooks(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/dr/playbooks`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/dr/playbooks`, "GET", undefined, init);
   }
 
   /** GET /admin/flags */
   getAdminFlags(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/flags`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/flags`, "GET", undefined, init);
   }
 
   /** POST /admin/flags */
@@ -570,7 +822,7 @@ export class EthosApiClient {
 
   /** GET /admin/flags/{key} */
   getAdminFlagsKey(key: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/admin/flags/${encodeURIComponent(key)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/admin/flags/${encodeURIComponent(key)}`, "GET", undefined, init);
   }
 
   /** POST /admin/flags/{key}/evaluate */
@@ -580,7 +832,7 @@ export class EthosApiClient {
 
   /** GET /alerts/rules */
   getAlertsRules(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/alerts/rules`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/alerts/rules`, "GET", undefined, init);
   }
 
   /** POST /alerts/rules */
@@ -590,12 +842,12 @@ export class EthosApiClient {
 
   /** GET /alerts/rules/{id} */
   getAlertsRulesId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/alerts/rules/${encodeURIComponent(id)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/alerts/rules/${encodeURIComponent(id)}`, "GET", undefined, init);
   }
 
   /** DELETE /alerts/rules/{id} */
   deleteAlertsRulesId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/alerts/rules/${encodeURIComponent(id)}`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/alerts/rules/${encodeURIComponent(id)}`, "DELETE", undefined, init);
   }
 
   /** POST /alerts/evaluate */
@@ -605,12 +857,12 @@ export class EthosApiClient {
 
   /** GET /alerts/fired */
   getAlertsFired(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/alerts/fired`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/alerts/fired`, "GET", undefined, init);
   }
 
   /** GET /aml/check/{address} */
   getAmlCheckAddress(address: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/aml/check/${encodeURIComponent(address)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/aml/check/${encodeURIComponent(address)}`, "GET", undefined, init);
   }
 
   /** POST /aml/flags */
@@ -620,12 +872,12 @@ export class EthosApiClient {
 
   /** GET /aml/flags */
   getAmlFlags(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/aml/flags`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/aml/flags`, "GET", undefined, init);
   }
 
   /** DELETE /aml/flags/{address} */
   deleteAmlFlagsAddress(address: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/aml/flags/${encodeURIComponent(address)}`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/aml/flags/${encodeURIComponent(address)}`, "DELETE", undefined, init);
   }
 
   /** POST /anomaly/observe */
@@ -635,12 +887,12 @@ export class EthosApiClient {
 
   /** GET /anomaly/alerts */
   getAnomalyAlerts(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/anomaly/alerts`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/anomaly/alerts`, "GET", undefined, init);
   }
 
   /** GET /anomaly/baseline/{metric} */
   getAnomalyBaselineMetric(metric: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/anomaly/baseline/${encodeURIComponent(metric)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/anomaly/baseline/${encodeURIComponent(metric)}`, "GET", undefined, init);
   }
 
   /** POST /anomaly/seasonality */
@@ -650,22 +902,22 @@ export class EthosApiClient {
 
   /** GET /anomaly/seasonality */
   getAnomalySeasonality(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/anomaly/seasonality`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/anomaly/seasonality`, "GET", undefined, init);
   }
 
   /** PUT /anomaly/seasonality/threshold */
   putAnomalySeasonalityThreshold(body?: unknown, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/anomaly/seasonality/threshold`, "PUT", body, init);
+    return this.requestWithRetry(`${this.baseUrl}/anomaly/seasonality/threshold`, "PUT", body, init);
   }
 
   /** GET /anomaly/system */
   getAnomalySystem(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/anomaly/system`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/anomaly/system`, "GET", undefined, init);
   }
 
   /** GET /anomaly/root-causes */
   getAnomalyRootCauses(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/anomaly/root-causes`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/anomaly/root-causes`, "GET", undefined, init);
   }
 
   /** POST /anomaly/investigations/{anomaly_id} */
@@ -675,7 +927,7 @@ export class EthosApiClient {
 
   /** GET /anomaly/investigations/{anomaly_id} */
   getAnomalyInvestigationsAnomalyId(anomalyId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/anomaly/investigations/${encodeURIComponent(anomalyId)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/anomaly/investigations/${encodeURIComponent(anomalyId)}`, "GET", undefined, init);
   }
 
   /** POST /capabilities/negotiate */
@@ -685,7 +937,7 @@ export class EthosApiClient {
 
   /** GET /capabilities/{name}/fallback */
   getCapabilitiesNameFallback(name: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/capabilities/${encodeURIComponent(name)}/fallback`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/capabilities/${encodeURIComponent(name)}/fallback`, "GET", undefined, init);
   }
 
   /** POST /deployments/canary */
@@ -695,7 +947,7 @@ export class EthosApiClient {
 
   /** GET /deployments/canary/{id} */
   getDeploymentsCanaryId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/deployments/canary/${encodeURIComponent(id)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/deployments/canary/${encodeURIComponent(id)}`, "GET", undefined, init);
   }
 
   /** POST /deployments/canary/{id}/evaluate */
@@ -715,12 +967,12 @@ export class EthosApiClient {
 
   /** GET /deployments/blue-green */
   getDeploymentsBlueGreen(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/deployments/blue-green`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/deployments/blue-green`, "GET", undefined, init);
   }
 
   /** GET /deployments/blue-green/{id} */
   getDeploymentsBlueGreenId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/deployments/blue-green/${encodeURIComponent(id)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/deployments/blue-green/${encodeURIComponent(id)}`, "GET", undefined, init);
   }
 
   /** POST /deployments/blue-green/{id}/switch */
@@ -745,12 +997,12 @@ export class EthosApiClient {
 
   /** GET /deployments/rollback/plan */
   getDeploymentsRollbackPlan(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/deployments/rollback/plan`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/deployments/rollback/plan`, "GET", undefined, init);
   }
 
   /** GET /deployments/rollback/plan/{id} */
   getDeploymentsRollbackPlanId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/deployments/rollback/plan/${encodeURIComponent(id)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/deployments/rollback/plan/${encodeURIComponent(id)}`, "GET", undefined, init);
   }
 
   /** POST /deployments/rollback/plan/{id}/run-tests */
@@ -765,7 +1017,7 @@ export class EthosApiClient {
 
   /** GET /deployments/rollback/history */
   getDeploymentsRollbackHistory(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/deployments/rollback/history`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/deployments/rollback/history`, "GET", undefined, init);
   }
 
   /** POST /graphql */
@@ -775,17 +1027,17 @@ export class EthosApiClient {
 
   /** GET /graphql/playground */
   getGraphqlPlayground(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/graphql/playground`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/graphql/playground`, "GET", undefined, init);
   }
 
   /** GET /health/consensus */
   getHealthConsensus(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/health/consensus`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/health/consensus`, "GET", undefined, init);
   }
 
   /** GET /metrics */
   getMetrics(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/metrics`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/metrics`, "GET", undefined, init);
   }
 
   /** POST /sla/policies */
@@ -795,22 +1047,22 @@ export class EthosApiClient {
 
   /** GET /sla/policies */
   getSlaPolicies(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/sla/policies`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/sla/policies`, "GET", undefined, init);
   }
 
   /** GET /sla/policies/{id} */
   getSlaPoliciesId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/sla/policies/${encodeURIComponent(id)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/sla/policies/${encodeURIComponent(id)}`, "GET", undefined, init);
   }
 
   /** PUT /sla/policies/{id} */
   putSlaPoliciesId(id: string, body?: unknown, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/sla/policies/${encodeURIComponent(id)}`, "PUT", body, init);
+    return this.requestWithRetry(`${this.baseUrl}/sla/policies/${encodeURIComponent(id)}`, "PUT", body, init);
   }
 
   /** DELETE /sla/policies/{id} */
   deleteSlaPoliciesId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/sla/policies/${encodeURIComponent(id)}`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/sla/policies/${encodeURIComponent(id)}`, "DELETE", undefined, init);
   }
 
   /** POST /sla/records */
@@ -820,27 +1072,27 @@ export class EthosApiClient {
 
   /** GET /sla/report */
   getSlaReport(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/sla/report`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/sla/report`, "GET", undefined, init);
   }
 
   /** GET /sla/breaches */
   getSlaBreaches(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/sla/breaches`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/sla/breaches`, "GET", undefined, init);
   }
 
   /** GET /sla/compliance */
   getSlaCompliance(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/sla/compliance`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/sla/compliance`, "GET", undefined, init);
   }
 
   /** GET /stream/vaults */
   getStreamVaults(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/stream/vaults`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/stream/vaults`, "GET", undefined, init);
   }
 
   /** GET /stream/events */
   getStreamEvents(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/stream/events`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/stream/events`, "GET", undefined, init);
   }
 
   /** POST /webauthn/register/begin */
@@ -865,12 +1117,12 @@ export class EthosApiClient {
 
   /** GET /webauthn/credentials/{user_id} */
   getWebauthnCredentialsUserId(userId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/webauthn/credentials/${encodeURIComponent(userId)}`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/webauthn/credentials/${encodeURIComponent(userId)}`, "GET", undefined, init);
   }
 
   /** DELETE /webauthn/credentials/{user_id}/{cred_id} */
   deleteWebauthnCredentialsUserIdCredId(userId: string, credId: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/webauthn/credentials/${encodeURIComponent(userId)}/${encodeURIComponent(credId)}`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/webauthn/credentials/${encodeURIComponent(userId)}/${encodeURIComponent(credId)}`, "DELETE", undefined, init);
   }
 
   /** POST /webauthn/credentials/{user_id}/{cred_id}/backup */
@@ -880,7 +1132,7 @@ export class EthosApiClient {
 
   /** GET /webhooks */
   getWebhooks(init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/webhooks`, "GET", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/webhooks`, "GET", undefined, init);
   }
 
   /** POST /webhooks */
@@ -890,11 +1142,48 @@ export class EthosApiClient {
 
   /** DELETE /webhooks/{id} */
   deleteWebhooksId(id: string, init?: RequestInit): Promise<Response> {
-    return this.request(`${this.baseUrl}/webhooks/${encodeURIComponent(id)}`, "DELETE", undefined, init);
+    return this.requestWithRetry(`${this.baseUrl}/webhooks/${encodeURIComponent(id)}`, "DELETE", undefined, init);
   }
 
   /** POST /webhooks/verify */
   postWebhooksVerify(body?: unknown, init?: RequestInit): Promise<Response> {
     return this.request(`${this.baseUrl}/webhooks/verify`, "POST", body, init);
   }
+}
+
+// ── Helpers (module-private, not exported) ───────────────────────────────────
+
+/**
+ * Computes the equal-jitter back-off delay for a given attempt number.
+ * attempt is 1-indexed (attempt=1 is the first retry, after the initial call).
+ */
+function computeDelay(
+  attempt: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  multiplier: number,
+): number {
+  const cap = Math.min(baseDelayMs * Math.pow(multiplier, attempt - 1), maxDelayMs);
+  // Equal jitter: half the cap is guaranteed, the other half is random.
+  return cap / 2 + Math.random() * (cap / 2);
+}
+
+/**
+ * Parses a `Retry-After` header value and returns the wait in milliseconds,
+ * or `null` if the header is absent or unparseable.
+ *
+ * Supports both delay-seconds (e.g. "5") and HTTP-date formats.
+ */
+function parseRetryAfter(header: string | null): number | null {
+  if (header === null) return null;
+  const seconds = Number(header.trim());
+  if (!Number.isNaN(seconds) && seconds >= 0) return seconds * 1_000;
+  const date = Date.parse(header);
+  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
+  return null;
+}
+
+/** Resolves after `ms` milliseconds. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
