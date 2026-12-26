@@ -18,8 +18,11 @@ services:
       # SQLite file on the named volume below. Survives `docker compose down`
       # (use `down -v` to delete it).
       DB_PATH: /var/lib/ethos-protocol/ethos-protocol.db
+    # Loopback only by default, matching Redis, so the backend is not reachable
+    # from other hosts. To expose it deliberately, put a reverse proxy in front
+    # of it or pass an explicit Compose override file (see README.md).
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       redis:
         condition: service_healthy
@@ -28,6 +31,22 @@ services:
       # Dockerfile, so what runs is what was built and scanned. Live reload
       # against ./backend/src lives in docker-compose.override.yml (#693).
       - ethos_data:/var/lib/ethos-protocol
+    # Restart automatically on failure; never restart when stopped intentionally
+    # (e.g. `docker compose stop`).  On-failure keeps the container around for
+    # inspection after a clean exit so post-mortem debugging remains possible.
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          # 1 CPU and 512 MB RAM cap the blast radius of a runaway backend
+          # process without starving it under normal load.
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          # Guarantee minimum resources so the scheduler never co-locates
+          # workloads that together exceed host capacity.
+          cpus: "0.25"
+          memory: 128M
 
   redis:
     image: redis:7-alpine
@@ -43,6 +62,15 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+        reservations:
+          cpus: "0.1"
+          memory: 32M
 
   stellar-quickstart:
     # Not pinned by digest yet: the digest must be taken from a registry that
@@ -54,6 +82,17 @@ services:
     # No host ports are published. Other containers reach it on the compose network.
     volumes:
       - quickstart_data:/var/lib/stellar
+    # Stellar quickstart is a development/testing dependency; restart on failure
+    # so the compose stack recovers if the node crashes during startup.
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 256M
 
 volumes:
   ethos_data:

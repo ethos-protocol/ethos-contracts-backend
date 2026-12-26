@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed duplicate `delete` block for `DELETE /api/vaults/{vault_id}/reminder-preferences` in `docs/openapi.yaml` that caused a TypeScript compilation error when the client was regenerated (#1167).
 
 ### Security
+- Scrape backend metrics over certificate-verified HTTPS and require a bearer
+  token from a Prometheus credentials file (#1164).
 - Require vault owner authorisation for `create_vault_snapshot` (#1071).
 - Expire pending admin transfer proposals after 7 days and add
   `cancel_admin_transfer`. A missing proposal timestamp is now an error
@@ -29,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Zero-value bonus claims are rejected; the unreachable fallback balance guard was removed (#1062)
 
 ### Added
+- Throw typed `ApiError` instances with parsed response bodies for non-2xx
+  TypeScript client responses (#1168).
+- Remove the duplicate reminder-preferences DELETE operation that generated a
+  duplicate TypeScript client method.
 - Publish a standard `st_chg` state-change event from 26 entry points that
   previously emitted nothing. Schema is documented in
   `contracts/ttl_vault/README.md` (#1074).
