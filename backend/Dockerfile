@@ -22,7 +22,7 @@
 # Multi-platform index digests preserve architecture selection while locking content.
 
 # ── Base: shared toolchain + system deps for building ───────────────────────
-FROM rust:1.96.1-slim-bookworm@sha256:e18a79fc84dfcfc3ab5ba72290398a644c135c97eaa881447fddc354ee4701a3 AS base
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS base
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc \
         pkg-config \
